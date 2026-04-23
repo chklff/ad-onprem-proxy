@@ -55,6 +55,32 @@ app.post('/create-user', async (req, res) => {
   }
 });
 
+// POST /set-photo
+// Body: { "username": "jsmith", "photoBase64": "<base64 string from Workday>" }
+app.post('/set-photo', async (req, res) => {
+  const { username, photoBase64 } = req.body;
+  if (!username || !photoBase64)
+    return res.status(400).json({ error: 'username and photoBase64 are required' });
+
+  const u = sanitize(username);
+
+  // Strip data URI prefix if present e.g. "data:image/jpeg;base64,..."
+  const cleanBase64 = photoBase64.replace(/^data:image\/\w+;base64,/, '');
+
+  const psCommand =
+    `$bytes = [Convert]::FromBase64String('${cleanBase64}'); ` +
+    `$u = Get-ADUser -Identity '${u}' -Properties thumbnailPhoto; ` +
+    `if ($u.thumbnailPhoto) { Set-ADUser -Identity '${u}' -Replace @{thumbnailPhoto=$bytes} } ` +
+    `else { Set-ADUser -Identity '${u}' -Add @{thumbnailPhoto=$bytes} }`;
+
+  try {
+    await runPS(psCommand);
+    res.json({ message: `Photo set for user ${u}.` });
+  } catch (err) {
+    res.status(500).json({ error: err });
+  }
+});
+
 // PUT /update-user/:username
 app.put('/update-user/:username', async (req, res) => {
   const u = sanitize(req.params.username);
