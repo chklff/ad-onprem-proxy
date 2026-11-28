@@ -1,5 +1,6 @@
 const express = require('express');
-const { exec } = require('child_process');
+const path = require('path');
+const { exec, spawn } = require('child_process');
 const { createHash, timingSafeEqual } = require('crypto');
 
 const AUTHORIZATION_ENV = 'AD_API_AUTHZ';
@@ -185,6 +186,10 @@ function securedRoute(method, path, operation, getResources, handler) {
 app.use(authenticate);
 app.use(express.json());
 
+const MAX_PHOTO_BYTES = 100 * 1024;
+const MAX_PHOTO_BASE64_LENGTH = Math.ceil(MAX_PHOTO_BYTES / 3) * 4;
+const SET_PHOTO_SCRIPT = path.join(__dirname, 'scripts', 'set-photo.ps1');
+
 // ─── Sanitize input to prevent PowerShell injection ───────────────────────────
 function sanitize(input) {
   if (typeof input !== 'string') return '';
@@ -204,6 +209,78 @@ function runPS(psCommand) {
         resolve(stdout.trim());
       }
     );
+  });
+}
+
+function decodePhotoBase64(photoBase64) {
+  if (typeof photoBase64 !== 'string') {
+    throw new Error('photoBase64 must be a Base64 string');
+  }
+
+  const dataUriPrefix = photoBase64.match(/^data:image\/[a-z0-9!#$&^_.+-]+;base64,/i);
+  const encoded = dataUriPrefix
+    ? photoBase64.slice(dataUriPrefix[0].length)
+    : photoBase64;
+
+  const canonicalBase64 =
+    /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+  if (!encoded || encoded.length > MAX_PHOTO_BASE64_LENGTH || !canonicalBase64.test(encoded)) {
+    throw new Error('photoBase64 must be canonical Base64 for an image up to 100 KiB');
+  }
+
+  const photoBytes = Buffer.from(encoded, 'base64');
+  if (photoBytes.length > MAX_PHOTO_BYTES || photoBytes.toString('base64') !== encoded) {
+    throw new Error('photoBase64 must be canonical Base64 for an image up to 100 KiB');
+  }
+
+  return photoBytes;
+}
+
+function setPhoto(username, photoBytes) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-File', SET_PHOTO_SCRIPT],
+      {
+        env: { ...process.env, AD_PROXY_PHOTO_USERNAME: username },
+        shell: false,
+        stdio: ['pipe', 'ignore', 'pipe'],
+        timeout: 15000,
+        windowsHide: true
+      }
+    );
+
+    let settled = false;
+    let stderr = '';
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', chunk => {
+      stderr += chunk;
+    });
+
+    const rejectOnce = error => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    };
+
+    child.on('error', error => rejectOnce(error.message));
+    child.stdin.on('error', error => {
+      if (!child.killed) child.kill();
+      rejectOnce(error.message);
+    });
+    child.on('close', (code, signal) => {
+      if (settled) return;
+      settled = true;
+      if (code !== 0) {
+        return reject(
+          stderr.trim() ||
+          (signal ? `PowerShell terminated by ${signal}` : `PowerShell exited with code ${code}`)
+        );
+      }
+      resolve();
+    });
+
+    child.stdin.end(photoBytes);
   });
 }
 
@@ -249,18 +326,15 @@ securedRoute('post', '/set-photo', 'set-photo', req => [
     return res.status(400).json({ error: 'username and photoBase64 are required' });
 
   const u = sanitize(username);
-
-  // Strip data URI prefix if present e.g. "data:image/jpeg;base64,..."
-  const cleanBase64 = photoBase64.replace(/^data:image\/\w+;base64,/, '');
-
-  const psCommand =
-    `$bytes = [Convert]::FromBase64String('${cleanBase64}'); ` +
-    `$u = Get-ADUser -Identity '${u}' -Properties thumbnailPhoto; ` +
-    `if ($u.thumbnailPhoto) { Set-ADUser -Identity '${u}' -Replace @{thumbnailPhoto=$bytes} } ` +
-    `else { Set-ADUser -Identity '${u}' -Add @{thumbnailPhoto=$bytes} }`;
+  let photoBytes;
+  try {
+    photoBytes = decodePhotoBase64(photoBase64);
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
 
   try {
-    await runPS(psCommand);
+    await setPhoto(u, photoBytes);
     res.json({ message: `Photo set for user ${u}.` });
   } catch (err) {
     res.status(500).json({ error: err });
