@@ -1,7 +1,188 @@
 const express = require('express');
 const { exec } = require('child_process');
+const { createHash, timingSafeEqual } = require('crypto');
+
+const AUTHORIZATION_ENV = 'AD_API_AUTHZ';
+const DEFAULT_USERS_OU = 'CN=Users,DC=domain,DC=local';
+const DOMAIN_SEARCH_BASE = 'DC=domain,DC=local';
+const DOMAIN_DIRECTORY = 'domain';
+
+// Every AD operation names the resources a principal must be allowed to use.
+// Permissions are exact-match and default-deny; "*" must be granted explicitly.
+const OPERATION_RESOURCE_TYPES = Object.freeze({
+  'create-user': ['user', 'ou'],
+  'set-photo': ['user'],
+  'update-user': ['user'],
+  'reset-password': ['user'],
+  'enable-user': ['user'],
+  'disable-user': ['user'],
+  'delete-user': ['user'],
+  'add-to-group': ['user', 'group'],
+  'remove-from-group': ['user', 'group'],
+  'get-user': ['user'],
+  'list-users': ['ou'],
+  'search-users': ['directory'],
+  'get-groups': ['user'],
+  'get-group-members': ['group'],
+  'check-user': ['user']
+});
+
+function authorizationConfigError(message) {
+  throw new Error(`${AUTHORIZATION_ENV}: ${message}`);
+}
+
+function normalizeResource(value) {
+  return value.toLowerCase();
+}
+
+function loadAuthorizationConfig(serialized) {
+  if (!serialized) return [];
+
+  let config;
+  try {
+    config = JSON.parse(serialized);
+  } catch {
+    return authorizationConfigError('must contain valid JSON');
+  }
+
+  if (!config || !Array.isArray(config.principals)) {
+    return authorizationConfigError('must define a principals array');
+  }
+
+  const principalIds = new Set();
+  const tokenDigests = new Set();
+
+  return config.principals.map((principal, principalIndex) => {
+    const prefix = `principals[${principalIndex}]`;
+    if (!principal || typeof principal.id !== 'string' || !principal.id.trim()) {
+      return authorizationConfigError(`${prefix}.id must be a non-empty string`);
+    }
+    if (principalIds.has(principal.id)) {
+      return authorizationConfigError(`${prefix}.id must be unique`);
+    }
+    principalIds.add(principal.id);
+
+    if (typeof principal.tokenSha256 !== 'string' || !/^[a-f0-9]{64}$/i.test(principal.tokenSha256)) {
+      return authorizationConfigError(`${prefix}.tokenSha256 must be a SHA-256 hex digest`);
+    }
+    const digestHex = principal.tokenSha256.toLowerCase();
+    if (tokenDigests.has(digestHex)) {
+      return authorizationConfigError(`${prefix}.tokenSha256 must be unique`);
+    }
+    tokenDigests.add(digestHex);
+
+    if (!Array.isArray(principal.permissions)) {
+      return authorizationConfigError(`${prefix}.permissions must be an array`);
+    }
+
+    const permissions = new Map();
+    principal.permissions.forEach((permission, permissionIndex) => {
+      const permissionPrefix = `${prefix}.permissions[${permissionIndex}]`;
+      if (!permission || !Object.hasOwn(OPERATION_RESOURCE_TYPES, permission.operation)) {
+        return authorizationConfigError(`${permissionPrefix}.operation is not supported`);
+      }
+      if (permissions.has(permission.operation)) {
+        return authorizationConfigError(`${permissionPrefix}.operation must be unique for the principal`);
+      }
+      if (!permission.resources || typeof permission.resources !== 'object' || Array.isArray(permission.resources)) {
+        return authorizationConfigError(`${permissionPrefix}.resources must be an object`);
+      }
+
+      const expectedTypes = OPERATION_RESOURCE_TYPES[permission.operation];
+      const suppliedTypes = Object.keys(permission.resources);
+      if (suppliedTypes.some(type => !expectedTypes.includes(type))) {
+        return authorizationConfigError(`${permissionPrefix}.resources contains an unsupported resource type`);
+      }
+
+      const resources = new Map();
+      expectedTypes.forEach(type => {
+        const values = permission.resources[type];
+        if (!Array.isArray(values) || values.length === 0) {
+          return authorizationConfigError(`${permissionPrefix}.resources.${type} must be a non-empty array`);
+        }
+        const normalizedValues = values.map((value, valueIndex) => {
+          if (typeof value !== 'string' || value.length === 0) {
+            return authorizationConfigError(
+              `${permissionPrefix}.resources.${type}[${valueIndex}] must be a non-empty string`
+            );
+          }
+          return normalizeResource(value);
+        });
+        resources.set(type, new Set(normalizedValues));
+      });
+
+      permissions.set(permission.operation, resources);
+    });
+
+    return {
+      id: principal.id,
+      tokenDigest: Buffer.from(digestHex, 'hex'),
+      permissions
+    };
+  });
+}
+
+const authorizedPrincipals = loadAuthorizationConfig(process.env[AUTHORIZATION_ENV]);
 
 const app = express();
+
+function rejectAuthentication(res) {
+  res.set('WWW-Authenticate', 'Bearer realm="ad-api"');
+  return res.status(401).json({ error: 'Authentication required' });
+}
+
+function authenticate(req, res, next) {
+  const header = req.get('authorization') || '';
+  const match = /^Bearer ([^\s,]+)$/i.exec(header);
+  if (!match || Buffer.byteLength(match[1], 'utf8') < 32 || match[1].length > 4096) {
+    return rejectAuthentication(res);
+  }
+
+  const requestDigest = createHash('sha256').update(match[1], 'utf8').digest();
+  let matchedPrincipal = null;
+  authorizedPrincipals.forEach(principal => {
+    if (timingSafeEqual(requestDigest, principal.tokenDigest)) matchedPrincipal = principal;
+  });
+
+  if (!matchedPrincipal) return rejectAuthentication(res);
+  req.authPrincipal = matchedPrincipal;
+  return next();
+}
+
+function requestedResource(type, value) {
+  const sanitized = sanitize(value);
+  return sanitized ? { type, value: sanitized } : null;
+}
+
+function authorize(operation, getResources) {
+  return (req, res, next) => {
+    const permission = req.authPrincipal.permissions.get(operation);
+    if (!permission) return res.status(403).json({ error: 'Forbidden' });
+
+    const resources = getResources(req);
+    const expectedTypes = OPERATION_RESOURCE_TYPES[operation];
+    const hasEveryTarget = resources.length === expectedTypes.length && expectedTypes.every(
+      (type, index) => resources[index] && resources[index].type === type
+    );
+    if (!hasEveryTarget) return res.status(403).json({ error: 'Forbidden' });
+
+    const permitted = resources.every(resource => {
+      const allowedValues = permission.get(resource.type);
+      return allowedValues && (
+        allowedValues.has('*') || allowedValues.has(normalizeResource(resource.value))
+      );
+    });
+
+    if (!permitted) return res.status(403).json({ error: 'Forbidden' });
+    return next();
+  };
+}
+
+function securedRoute(method, path, operation, getResources, handler) {
+  app[method](path, authorize(operation, getResources), handler);
+}
+
+app.use(authenticate);
 app.use(express.json());
 
 // ─── Sanitize input to prevent PowerShell injection ───────────────────────────
@@ -31,7 +212,10 @@ function runPS(psCommand) {
 // ════════════════════════════════════════════════════════
 
 // POST /create-user
-app.post('/create-user', async (req, res) => {
+securedRoute('post', '/create-user', 'create-user', req => [
+  requestedResource('user', req.body?.username),
+  requestedResource('ou', req.body?.ou || DEFAULT_USERS_OU)
+], async (req, res) => {
   const { username, firstname, lastname, password, ou } = req.body;
   if (!username || !firstname || !lastname || !password)
     return res.status(400).json({ error: 'username, firstname, lastname, password are required' });
@@ -40,7 +224,7 @@ app.post('/create-user', async (req, res) => {
   const fn = sanitize(firstname);
   const ln = sanitize(lastname);
   const pw = sanitize(password);
-  const path = ou ? sanitize(ou) : 'CN=Users,DC=domain,DC=local';
+  const path = ou ? sanitize(ou) : DEFAULT_USERS_OU;
   const dn = `${fn} ${ln}`;
 
   try {
@@ -57,7 +241,9 @@ app.post('/create-user', async (req, res) => {
 
 // POST /set-photo
 // Body: { "username": "jsmith", "photoBase64": "<base64 string from Workday>" }
-app.post('/set-photo', async (req, res) => {
+securedRoute('post', '/set-photo', 'set-photo', req => [
+  requestedResource('user', req.body?.username)
+], async (req, res) => {
   const { username, photoBase64 } = req.body;
   if (!username || !photoBase64)
     return res.status(400).json({ error: 'username and photoBase64 are required' });
@@ -82,7 +268,9 @@ app.post('/set-photo', async (req, res) => {
 });
 
 // PUT /update-user/:username
-app.put('/update-user/:username', async (req, res) => {
+securedRoute('put', '/update-user/:username', 'update-user', req => [
+  requestedResource('user', req.params.username)
+], async (req, res) => {
   const u = sanitize(req.params.username);
   const { title, department, email, phone } = req.body;
 
@@ -103,7 +291,9 @@ app.put('/update-user/:username', async (req, res) => {
 });
 
 // POST /reset-password
-app.post('/reset-password', async (req, res) => {
+securedRoute('post', '/reset-password', 'reset-password', req => [
+  requestedResource('user', req.body?.username)
+], async (req, res) => {
   const { username, newPassword } = req.body;
   if (!username || !newPassword)
     return res.status(400).json({ error: 'username and newPassword are required' });
@@ -123,7 +313,9 @@ app.post('/reset-password', async (req, res) => {
 });
 
 // POST /enable-user
-app.post('/enable-user', async (req, res) => {
+securedRoute('post', '/enable-user', 'enable-user', req => [
+  requestedResource('user', req.body?.username)
+], async (req, res) => {
   const u = sanitize(req.body.username);
   if (!u) return res.status(400).json({ error: 'username is required' });
   try {
@@ -135,7 +327,9 @@ app.post('/enable-user', async (req, res) => {
 });
 
 // POST /disable-user
-app.post('/disable-user', async (req, res) => {
+securedRoute('post', '/disable-user', 'disable-user', req => [
+  requestedResource('user', req.body?.username)
+], async (req, res) => {
   const u = sanitize(req.body.username);
   if (!u) return res.status(400).json({ error: 'username is required' });
   try {
@@ -147,7 +341,9 @@ app.post('/disable-user', async (req, res) => {
 });
 
 // DELETE /delete-user/:username
-app.delete('/delete-user/:username', async (req, res) => {
+securedRoute('delete', '/delete-user/:username', 'delete-user', req => [
+  requestedResource('user', req.params.username)
+], async (req, res) => {
   const u = sanitize(req.params.username);
   try {
     await runPS(`Remove-ADUser -Identity '${u}' -Confirm:$false`);
@@ -158,7 +354,10 @@ app.delete('/delete-user/:username', async (req, res) => {
 });
 
 // POST /add-to-group
-app.post('/add-to-group', async (req, res) => {
+securedRoute('post', '/add-to-group', 'add-to-group', req => [
+  requestedResource('user', req.body?.username),
+  requestedResource('group', req.body?.group)
+], async (req, res) => {
   const { username, group } = req.body;
   if (!username || !group) return res.status(400).json({ error: 'username and group are required' });
   const u = sanitize(username);
@@ -172,7 +371,10 @@ app.post('/add-to-group', async (req, res) => {
 });
 
 // POST /remove-from-group
-app.post('/remove-from-group', async (req, res) => {
+securedRoute('post', '/remove-from-group', 'remove-from-group', req => [
+  requestedResource('user', req.body?.username),
+  requestedResource('group', req.body?.group)
+], async (req, res) => {
   const { username, group } = req.body;
   if (!username || !group) return res.status(400).json({ error: 'username and group are required' });
   const u = sanitize(username);
@@ -190,7 +392,9 @@ app.post('/remove-from-group', async (req, res) => {
 // ════════════════════════════════════════════════════════
 
 // GET /get-user/:username
-app.get('/get-user/:username', async (req, res) => {
+securedRoute('get', '/get-user/:username', 'get-user', req => [
+  requestedResource('user', req.params.username)
+], async (req, res) => {
   const u = sanitize(req.params.username);
   try {
     const out = await runPS(
@@ -203,8 +407,10 @@ app.get('/get-user/:username', async (req, res) => {
 });
 
 // GET /list-users?ou=OU=Sales,DC=domain,DC=local&filter=*
-app.get('/list-users', async (req, res) => {
-  const ou     = req.query.ou     ? sanitize(req.query.ou)     : 'DC=domain,DC=local';
+securedRoute('get', '/list-users', 'list-users', req => [
+  requestedResource('ou', req.query.ou || DOMAIN_SEARCH_BASE)
+], async (req, res) => {
+  const ou     = req.query.ou     ? sanitize(req.query.ou)     : DOMAIN_SEARCH_BASE;
   const filter = req.query.filter ? sanitize(req.query.filter) : '*';
   try {
     const out = await runPS(
@@ -220,7 +426,9 @@ app.get('/list-users', async (req, res) => {
 });
 
 // GET /search-users?query=john
-app.get('/search-users', async (req, res) => {
+securedRoute('get', '/search-users', 'search-users', () => [
+  requestedResource('directory', DOMAIN_DIRECTORY)
+], async (req, res) => {
   const q = sanitize(req.query.query || '');
   if (!q) return res.status(400).json({ error: 'query param is required' });
   try {
@@ -235,7 +443,9 @@ app.get('/search-users', async (req, res) => {
 });
 
 // GET /get-groups/:username
-app.get('/get-groups/:username', async (req, res) => {
+securedRoute('get', '/get-groups/:username', 'get-groups', req => [
+  requestedResource('user', req.params.username)
+], async (req, res) => {
   const u = sanitize(req.params.username);
   try {
     const out = await runPS(
@@ -249,7 +459,9 @@ app.get('/get-groups/:username', async (req, res) => {
 });
 
 // GET /get-group-members/:group
-app.get('/get-group-members/:group', async (req, res) => {
+securedRoute('get', '/get-group-members/:group', 'get-group-members', req => [
+  requestedResource('group', req.params.group)
+], async (req, res) => {
   const g = sanitize(req.params.group);
   try {
     const out = await runPS(
@@ -263,7 +475,9 @@ app.get('/get-group-members/:group', async (req, res) => {
 });
 
 // GET /check-user/:username  — returns { exists: true/false }
-app.get('/check-user/:username', async (req, res) => {
+securedRoute('get', '/check-user/:username', 'check-user', req => [
+  requestedResource('user', req.params.username)
+], async (req, res) => {
   const u = sanitize(req.params.username);
   try {
     const out = await runPS(
